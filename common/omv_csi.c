@@ -40,6 +40,7 @@
 #include "py/mphal.h"
 #include "omv_gpio.h"
 #include "omv_i2c.h"
+#include "omv_i3c.h"
 #include "omv_csi.h"
 #include "board_config.h"
 #include "framebuffer.h"
@@ -114,6 +115,9 @@ typedef struct _i2c_dev {
 } i2c_dev_t;
 
 static omv_i2c_t csi_i2c;
+#if defined(OMV_CSI_I3C_ID)
+static omv_i3c_t csi_i3c;
+#endif
 static omv_clk_t csi_clk;
 
 // *INDENT-OFF*
@@ -306,7 +310,7 @@ __weak int omv_csi_abort(omv_csi_t *csi, bool fifo_flush, bool in_irq) {
         framebuffer_flush(csi->fb);
     }
 
-    if (csi->fsync_pin) {
+    if (csi->fsync_pin && csi->trigger_mode == OMV_CSI_TRIGGER_OUT) {
         omv_gpio_write(csi->fsync_pin, 0);
     }
 
@@ -351,6 +355,7 @@ __weak int omv_csi_reset(omv_csi_t *csi, bool hard) {
     #endif // MICROPY_PY_IMU
     csi->color_palette = rainbow_table;
     csi->disable_full_flush = false;
+    omv_csi_set_trigger_mode(csi, OMV_CSI_TRIGGER_OFF);
     csi->vsync_cb = (omv_csi_cb_t) {
         NULL, NULL
     };
@@ -430,6 +435,51 @@ __weak int omv_csi_reset(omv_csi_t *csi, bool hard) {
     framebuffer_flush(csi->fb);
     return 0;
 }
+
+#if defined(OMV_CSI_I3C_ID)
+// I3C sensors don't answer the I2C scan, so look for them with ENTDAA on the
+// I3C controller sharing the bus pins. The bus stays on it if any are found.
+static size_t omv_csi_detect_i3c(omv_i2c_t *i2c, i2c_dev_t *dev_list, size_t size) {
+    uint8_t addrs[OMV_CSI_MAX_DEVICES];
+    uint64_t pids[OMV_CSI_MAX_DEVICES];
+    uint32_t bus_id = i2c->id;
+    uint32_t speed = i2c->speed;
+    size_t dev_count = 0;
+    int count = 0;
+
+    // Hand the bus pins from the I2C controller to the I3C controller, which
+    // the bus reaches its targets through.
+    omv_i2c_deinit(i2c);
+    if (omv_i3c_init(&csi_i3c, OMV_CSI_I3C_ID, OMV_CSI_I3C_SPEED) == 0 &&
+        omv_i2c_init(i2c, OMV_CSI_I3C_ID, OMV_CSI_I3C_SPEED) == 0) {
+        count = OMV_MIN(omv_i3c_daa(&csi_i3c, addrs, pids, OMV_ARRAY_SIZE(addrs)), (int) OMV_ARRAY_SIZE(addrs));
+    }
+
+    for (int i = 0; i < count && dev_count < size; i++) {
+        uint32_t chip_id = pids[i] >> 16;
+
+        switch (chip_id) {
+            #if (OMV_VL53L9CX_ENABLE == 1)
+            case VL53L9CX_ID:
+                dev_list[dev_count++] = (i2c_dev_t) {
+                    addrs[i], chip_id
+                };
+                break;
+            #endif // (OMV_VL53L9CX_ENABLE == 1)
+        }
+    }
+
+    // No I3C sensors, so return the pins to the I2C controller, which
+    // supports clock stretching and slower rates.
+    if (dev_count == 0) {
+        omv_i2c_deinit(i2c);
+        omv_i3c_deinit(&csi_i3c);
+        omv_i2c_init(i2c, bus_id, speed);
+    }
+
+    return dev_count;
+}
+#endif // defined(OMV_CSI_I3C_ID)
 
 static size_t omv_csi_detect(omv_i2c_t *i2c, i2c_dev_t *dev_list) {
     size_t dev_count = 0;
@@ -578,6 +628,12 @@ int omv_csi_probe(omv_i2c_t *i2c) {
         dev_count = omv_csi_detect(i2c, dev_list);
     }
 
+    // I3C sensors are probed after the scan settles on a polarity, which
+    // keeps them from ending it before the I2C sensors are out of reset.
+    #if defined(OMV_CSI_I3C_ID)
+    dev_count += omv_csi_detect_i3c(i2c, &dev_list[dev_count], OMV_CSI_MAX_DEVICES - dev_count);
+    #endif
+
     // Track elapsed time since power-on.
     uint32_t power_time_ms = mp_hal_ticks_ms();
 
@@ -636,9 +692,8 @@ int omv_csi_probe(omv_i2c_t *i2c) {
             return OMV_CSI_ERROR_ISC_INIT_FAILED;
         }
 
-        if (csi->fsync_pin) {
-            omv_gpio_config(csi->fsync_pin, OMV_GPIO_MODE_OUTPUT, OMV_GPIO_PULL_NONE, OMV_GPIO_SPEED_LOW, -1);
-        }
+        // The frame sync pin is not driven until the trigger out mode is enabled.
+        omv_csi_set_trigger_mode(csi, OMV_CSI_TRIGGER_OFF);
 
         // Sensors can change the clock's frequency or disable it
         // (with clk_hz=0). This is allowed only if the clock is
@@ -938,6 +993,11 @@ __weak int omv_csi_set_framerate(omv_csi_t *csi, int framerate) {
 }
 
 __weak void omv_csi_throttle_framerate(omv_csi_t *csi) {
+    // A triggered sensor outputs one frame per trigger, so the triggers set the frame rate.
+    if (csi->trigger_mode != OMV_CSI_TRIGGER_OFF) {
+        return;
+    }
+
     if (!csi->first_line) {
         csi->first_line = true;
         uint32_t tick = mp_hal_ticks_ms();
@@ -1662,6 +1722,11 @@ __weak int omv_csi_set_framebuffers(omv_csi_t *csi, size_t count) {
     size_t frame_size = csi->resolution[csi->framesize][0] * csi->resolution[csi->framesize][1] * 2;
     #endif
 
+    // The sensor's frames are captured into the buffers and rendered in place.
+    if (csi->get_framebuffer_size) {
+        frame_size = IM_MAX(frame_size, csi->get_framebuffer_size(csi));
+    }
+
     if (count == -1) {
         for (size_t i = 3; i > 0; i--) {
             if (!framebuffer_resize(csi->fb, i, frame_size)) {
@@ -1708,6 +1773,19 @@ __weak int omv_csi_set_lens_correction(omv_csi_t *csi, int enable, int radi, int
     }
 
     return 0;
+}
+
+void omv_csi_set_trigger_mode(omv_csi_t *csi, omv_csi_trigger_mode_t mode) {
+    csi->trigger_mode = mode;
+
+    if (csi->fsync_pin) {
+        if (mode == OMV_CSI_TRIGGER_OUT) {
+            omv_gpio_config(csi->fsync_pin, OMV_GPIO_MODE_OUTPUT, OMV_GPIO_PULL_NONE, OMV_GPIO_SPEED_LOW, -1);
+            omv_gpio_write(csi->fsync_pin, 0);
+        } else {
+            omv_gpio_config(csi->fsync_pin, OMV_GPIO_MODE_INPUT, OMV_GPIO_PULL_NONE, OMV_GPIO_SPEED_LOW, -1);
+        }
+    }
 }
 
 __weak int omv_csi_ioctl(omv_csi_t *csi, int request, void *arg) {
@@ -1964,16 +2042,21 @@ __weak int omv_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags) {
         csi->fb->pending = false;
     }
 
-    // Toggle FSYNC.
-    if (csi->fsync_pin) {
+    // Trigger the sensor.
+    bool trigger = csi->fsync_pin && csi->trigger_mode == OMV_CSI_TRIGGER_OUT;
+
+    if (trigger) {
         omv_gpio_write(csi->fsync_pin, 1);
+    } else if (csi->trigger_mode == OMV_CSI_TRIGGER_SOFT) {
+        if (omv_csi_ioctl(csi, OMV_CSI_IOCTL_SOFT_TRIGGER, NULL) != 0) {
+            return OMV_CSI_ERROR_CTL_FAILED;
+        }
     }
 
     // Call the sensor specific function.
     int ret = csi->snapshot(csi, image, flags);
 
-    // Toggle FSYNC.
-    if (csi->fsync_pin) {
+    if (trigger) {
         omv_gpio_write(csi->fsync_pin, 0);
     }
 
@@ -2025,6 +2108,7 @@ const char *omv_csi_name(omv_csi_t *csi) {
         case PAG7920_ID:         return "PAG7920";
         case PAG7936_ID:         return "PAG7936";
         case PS5520_ID:          return "PS5520";
+        case VL53L9CX_ID:        return "VL53L9CX";
         case PAJ6100_ID:         return "PAJ6100";
         case FROGEYE2020_ID:     return "FROGEYE2020";
         case SOFTCSI_ID:         return "SoftCSI";

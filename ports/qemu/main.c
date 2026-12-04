@@ -45,7 +45,9 @@
 #include "file_utils.h"
 #include "umalloc.h"
 #include "framebuffer.h"
+#include "py_image.h"
 #include "omv_csi.h"
+#include "py_csi.h"
 
 #if MICROPY_PY_LWIP
 #include "lwip/init.h"
@@ -76,9 +78,13 @@ soft_reset:
     mp_init_gc_stack(&_sstack, &_estack, &_heap_start, &_heap_end, 1024);
 
     mp_init();
+    #if MICROPY_PY_CSI
+    py_csi_init0();
+    #endif // MICROPY_PY_CSI
 
     uma_init();
     framebuffer_init0();
+    py_font_init0();
 
     imlib_init();
 

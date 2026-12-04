@@ -333,6 +333,9 @@ static mp_obj_t py_ml_model_predict(size_t n_args, const mp_obj_t *pos_args, mp_
     bool callback = args[ARG_callback].u_obj != mp_const_none;
     bool postprocess = model->postprocess != mp_const_none || callback;
 
+    // Hold the transient pool, if any, from writing the inputs until the outputs have been used,
+    // as it can be the NPU's RAM. If an exception skips the release, the next acquire re-uses it.
+    uma_transient_acquire();
     py_ml_process_input(model, pos_args[1]);
     model->backend->run_inference(model);
 
@@ -344,6 +347,7 @@ static mp_obj_t py_ml_model_predict(size_t n_args, const mp_obj_t *pos_args, mp_
         output = mp_call_function_n_kw(callback ? args[ARG_callback].u_obj : model->postprocess, 3, 0, fargs);
     }
 
+    uma_transient_release();
     return output;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_ml_model_predict_obj, 2, py_ml_model_predict);
@@ -536,10 +540,22 @@ static MP_DEFINE_CONST_OBJ_TYPE(
     );
 
 extern const mp_obj_type_t py_ml_nms_type;
+#if MICROPY_PY_ML_OPS
+extern const mp_obj_fun_builtin_var_t py_ml_convex_upsample_obj;
+extern const mp_obj_fun_builtin_fixed_t py_ml_depth_to_space_obj;
+extern const mp_obj_fun_builtin_fixed_t py_ml_grid_sample_obj;
+extern const mp_obj_type_t py_ml_logmel_type;
+#endif
 
 static const mp_rom_map_elem_t py_ml_globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),            MP_OBJ_NEW_QSTR(MP_QSTR_ml) },
     { MP_ROM_QSTR(MP_QSTR_Model),               MP_ROM_PTR(&py_ml_model_type) },
+    #if MICROPY_PY_ML_OPS
+    { MP_ROM_QSTR(MP_QSTR_convex_upsample),     MP_ROM_PTR(&py_ml_convex_upsample_obj) },
+    { MP_ROM_QSTR(MP_QSTR_depth_to_space),      MP_ROM_PTR(&py_ml_depth_to_space_obj) },
+    { MP_ROM_QSTR(MP_QSTR_grid_sample),         MP_ROM_PTR(&py_ml_grid_sample_obj) },
+    { MP_ROM_QSTR(MP_QSTR_LogMel),              MP_ROM_PTR(&py_ml_logmel_type) },
+    #endif
 };
 
 static MP_DEFINE_CONST_DICT(py_ml_globals_dict, py_ml_globals_dict_table);
