@@ -31,11 +31,12 @@
  * CSI Python module.
  */
 #include <stdio.h>
+#include <string.h>
 #include "py/mphal.h"
 #include "py/runtime.h"
 #include "shared/runtime/mpirq.h"
 
-#if MICROPY_PY_CSI_NG
+#if MICROPY_PY_CSI
 
 #include "omv_csi.h"
 #include "omv_gpio.h"
@@ -53,6 +54,7 @@
 #include "board_config.h"
 #include "omv_i2c.h"
 #include "py_helper.h"
+#include "py_csi.h"
 #include "framebuffer.h"
 #if MICROPY_PY_ULAB
 #include "ndarray.h"
@@ -125,6 +127,15 @@ static MP_DEFINE_CONST_FUN_OBJ_0(py_csi_devices_obj, py_csi_devices);
 
 static mp_obj_t py_csi_deinit(mp_obj_t self_in) {
     py_csi_obj_t *self = MP_OBJ_TO_PTR(self_in);
+
+    // Remove the callbacks, which are called with this object and would
+    // otherwise be called after it's freed. The IRQs must not see half of one.
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    omv_csi_set_vsync_callback(self->csi, (omv_csi_cb_t) { NULL, NULL });
+    omv_csi_set_frame_callback(self->csi, (omv_csi_cb_t) { NULL, NULL });
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    self->vsync_cb = mp_const_none;
+    self->frame_cb = mp_const_none;
 
     // Abort any ongoing capture.
     omv_csi_abort(self->csi, true, false);
@@ -1062,6 +1073,44 @@ static mp_obj_t py_csi_pack_lepton_attr(const void *arg) {
     return mp_obj_new_bytearray_by_ref(a->attr.len * sizeof(uint16_t), a->attr.data);
 }
 
+#if MICROPY_PY_ULAB
+static void py_csi_unpack_lepton_temps(py_csi_obj_t *self, size_t n_args,
+                                       const mp_obj_t *args, void *arg) {
+    lepton_ioctl_arg_t *a = arg;
+    // The temperatures are written as floats, which must be the type of the array.
+    _Static_assert(sizeof(mp_float_t) == sizeof(float), "ulab floats must be single precision");
+    lepton_ioctl_arg_t width = {0}, height = {0};
+
+    if (omv_csi_ioctl(self->csi, OMV_CSI_IOCTL_LEPTON_GET_WIDTH, &width) < 0 ||
+        omv_csi_ioctl(self->csi, OMV_CSI_IOCTL_LEPTON_GET_HEIGHT, &height) < 0) {
+        omv_csi_raise_error(OMV_CSI_ERROR_CTL_FAILED);
+    }
+
+    if (!MP_OBJ_IS_TYPE(args[0], &ulab_ndarray_type)) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Expected a ndarray with dtype float"));
+    }
+
+    ndarray_obj_t *array = MP_OBJ_TO_PTR(args[0]);
+
+    if (array->dtype != NDARRAY_FLOAT) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Expected a ndarray with dtype float"));
+    }
+
+    // The temperatures are laid out like the image.
+    uint32_t w = self->csi->transpose ? height.ivalue : width.ivalue;
+    uint32_t h = self->csi->transpose ? width.ivalue : height.ivalue;
+
+    if (!(ndarray_is_dense(array) && (array->ndim == 2) &&
+          (array->shape[ULAB_MAX_DIMS - 2] == h) &&
+          (array->shape[ULAB_MAX_DIMS - 1] == w))) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+                          MP_ERROR_TEXT("Expected a dense ndarray with shape (%d, %d)"), h, w);
+    }
+
+    a->temps = (float *) array->array;
+}
+#endif // MICROPY_PY_ULAB
+
 #if (OMV_GENX320_ENABLE == 1)
 static mp_obj_t py_csi_pack_genx320_image(const void *arg) {
     const genx320_ioctl_arg_t *a = arg;
@@ -1097,12 +1146,56 @@ static void py_csi_unpack_genx320_events(py_csi_obj_t *self, size_t n_args,
 }
 #endif // (OMV_GENX320_ENABLE == 1)
 
+#if (OMV_CSI_TOF_ENABLE == 1)
+static void py_csi_unpack_tof_planes(py_csi_obj_t *self, size_t n_args,
+                                     const mp_obj_t *args, void *arg) {
+    omv_csi_tof_ioctl_arg_t *a = arg;
+    // The planes are written as floats, which must be the type of the array.
+    _Static_assert(sizeof(mp_float_t) == sizeof(float), "ulab floats must be single precision");
+    omv_csi_tof_ioctl_arg_t enabled = {0};
+
+    // The array holds the enabled planes.
+    int error = omv_csi_ioctl(self->csi, OMV_CSI_IOCTL_TOF_GET_ENABLED_PLANES, &enabled);
+    if (error < 0) {
+        omv_csi_raise_error(error);
+    }
+
+    uint32_t count = __builtin_popcount(enabled.ivalue);
+
+    if (!MP_OBJ_IS_TYPE(args[0], &ulab_ndarray_type)) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Expected a ndarray with dtype float"));
+    }
+
+    ndarray_obj_t *array = MP_OBJ_TO_PTR(args[0]);
+
+    if (array->dtype != NDARRAY_FLOAT) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Expected a ndarray with dtype float"));
+    }
+
+    // The planes are laid out like the image, so the array has its shape.
+    framebuffer_t *fb = self->csi->fb;
+    uint32_t width = self->csi->transpose ? fb->v : fb->u;
+    uint32_t height = self->csi->transpose ? fb->u : fb->v;
+
+    if (!(ndarray_is_dense(array) && (array->ndim == 3) &&
+          (array->shape[ULAB_MAX_DIMS - 3] == height) &&
+          (array->shape[ULAB_MAX_DIMS - 2] == width) &&
+          (array->shape[ULAB_MAX_DIMS - 1] == count))) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+                          MP_ERROR_TEXT("Expected a dense ndarray with shape (%d, %d, %d)"),
+                          height, width, count);
+    }
+
+    a->planes = (float *) array->array;
+}
+#endif // (OMV_CSI_TOF_ENABLE == 1)
+
 static const py_csi_ioctl_desc_t py_csi_ioctl_table[] = {
     // Common requests.
     { OMV_CSI_IOCTL_SET_READOUT_WINDOW,    1, 1, "W",  "",     NULL, NULL },
     { OMV_CSI_IOCTL_GET_READOUT_WINDOW,    0, 0, "",   "iiii", NULL, NULL },
     { OMV_CSI_IOCTL_SET_TRIGGERED_MODE,    1, 1, "i",  "",     NULL, NULL },
-    { OMV_CSI_IOCTL_GET_TRIGGERED_MODE,    0, 0, "",   "b",    NULL, NULL },
+    { OMV_CSI_IOCTL_GET_TRIGGERED_MODE,    0, 0, "",   "i",    NULL, NULL },
     { OMV_CSI_IOCTL_SET_FOV_WIDE,          1, 1, "i",  "",     NULL, NULL },
     { OMV_CSI_IOCTL_GET_FOV_WIDE,          0, 0, "",   "b",    NULL, NULL },
     { OMV_CSI_IOCTL_TRIGGER_AUTO_FOCUS,    0, 0, "",   "",     NULL, NULL },
@@ -1128,6 +1221,9 @@ static const py_csi_ioctl_desc_t py_csi_ioctl_table[] = {
     { OMV_CSI_IOCTL_LEPTON_GET_MODE,       0, 0, "",   "bb",   NULL, NULL },
     { OMV_CSI_IOCTL_LEPTON_SET_RANGE,      2, 2, "ff", "",     NULL, NULL },
     { OMV_CSI_IOCTL_LEPTON_GET_RANGE,      0, 0, "",   "ff",   NULL, NULL },
+    #if MICROPY_PY_ULAB
+    { OMV_CSI_IOCTL_LEPTON_READ_TEMPS,     1, 1, NULL, "",     py_csi_unpack_lepton_temps, NULL },
+    #endif
     { OMV_CSI_IOCTL_LEPTON_SET_ATTRIBUTE,  2, 2, NULL, "",     py_csi_unpack_lepton_set_attr, NULL },
     { OMV_CSI_IOCTL_LEPTON_GET_ATTRIBUTE,  2, 2, NULL, NULL,   py_csi_unpack_lepton_get_attr,
       py_csi_pack_lepton_attr },
@@ -1192,6 +1288,21 @@ static const py_csi_ioctl_desc_t py_csi_ioctl_table[] = {
     { OMV_CSI_IOCTL_BOSON_GET_TEMP_FROM_COUNTS,   2, 2, "ii", "__f",      NULL, NULL },
     { OMV_CSI_IOCTL_BOSON_GET_RBFO,               2, 2, "ii", "__ffff",   NULL, NULL },
     #endif // (OMV_BOSON_ENABLE == 1)
+
+    #if (OMV_CSI_TOF_ENABLE == 1)
+    // Time-of-flight sensors.
+    { OMV_CSI_IOCTL_TOF_GET_PLANES,             0, 0, "",   "i",  NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_SET_PLANES,             1, 1, "i",  "",   NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_GET_ENABLED_PLANES,     0, 0, "",   "i",  NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_READ_PLANES,            1, 1, NULL, "",   py_csi_unpack_tof_planes, NULL },
+    { OMV_CSI_IOCTL_TOF_SET_RANGE,              2, 2, "ii", "",   NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_GET_RANGE,              0, 0, "",   "ii", NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_SET_MODE,               1, 1, "i",  "",   NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_GET_MODE,               0, 0, "",   "i",  NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_GET_INTRINSICS,         0, 0, "",   "ffff", NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_SET_FILTER,             1, 1, "i",  "",   NULL, NULL },
+    { OMV_CSI_IOCTL_TOF_GET_FILTER,             0, 0, "",   "i",  NULL, NULL },
+    #endif // (OMV_CSI_TOF_ENABLE == 1)
 };
 
 static const py_csi_ioctl_desc_t *py_csi_ioctl_find(int request) {
@@ -1220,6 +1331,9 @@ static mp_obj_t py_csi_ioctl(size_t n_args, const mp_obj_t *args) {
         #endif
         #if (OMV_BOSON_ENABLE == 1)
         boson_ioctl_arg_t boson;
+        #endif
+        #if (OMV_CSI_TOF_ENABLE == 1)
+        omv_csi_tof_ioctl_arg_t tof;
         #endif
     } arg = {0};
 
@@ -1342,11 +1456,20 @@ mp_obj_t py_csi_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, 
         omv_csi_raise_error(OMV_CSI_ERROR_ISC_UNDETECTED);
     }
 
-    py_csi_obj_t *self = mp_obj_malloc_with_finaliser(py_csi_obj_t, &py_csi_type);
-    self->csi = csi;
-    self->frame_cb = mp_const_none;
-    self->vsync_cb = mp_const_none;
-    self->vsync_state = false;
+    // Each sensor has one object, which holds the sensor's framebuffer and is
+    // passed to its callbacks, so it's returned again instead of another one.
+    mp_obj_t *obj = &MP_STATE_PORT(py_csi_obj)[csi - csi_all];
+    py_csi_obj_t *self = MP_OBJ_TO_PTR(*obj);
+
+    if (*obj == MP_OBJ_NULL) {
+        self = mp_obj_malloc_with_finaliser(py_csi_obj_t, &py_csi_type);
+        self->csi = csi;
+        self->frame_cb = mp_const_none;
+        self->vsync_cb = mp_const_none;
+        self->vsync_state = false;
+        *obj = MP_OBJ_FROM_PTR(self);
+    }
+
     csi->disable_delays = !args[ARG_delays].u_bool;
     csi->disable_full_flush = !args[ARG_fflush].u_bool;
 
@@ -1365,6 +1488,10 @@ mp_obj_t py_csi_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, 
         }
     } else if (mp_obj_is_true(args[ARG_stream].u_obj)) {
         stream_fb->source = csi->chip_id;
+    } else if (omv_csi_match(csi, stream_fb->source)) {
+        // The sensor may still be the source, set by the IDE or an earlier
+        // script, so it's cleared.
+        stream_fb->source = 0;
     }
 
     #if MICROPY_PY_IMU
@@ -1495,6 +1622,7 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PAG7920),         MP_ROM_INT(PAG7920_ID) },
     { MP_ROM_QSTR(MP_QSTR_PAG7936),         MP_ROM_INT(PAG7936_ID) },
     { MP_ROM_QSTR(MP_QSTR_PAJ6100),         MP_ROM_INT(PAJ6100_ID) },
+    { MP_ROM_QSTR(MP_QSTR_VL53L9CX),        MP_ROM_INT(VL53L9CX_ID) },
     { MP_ROM_QSTR(MP_QSTR_FROGEYE2020),     MP_ROM_INT(FROGEYE2020_ID) },
     { MP_ROM_QSTR(MP_QSTR_SOFTCSI),         MP_ROM_INT(SOFTCSI_ID) },
 
@@ -1533,6 +1661,12 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_WQXGA),           MP_ROM_INT(OMV_CSI_FRAMESIZE_WQXGA) },    /* 2560x1600 */
     { MP_ROM_QSTR(MP_QSTR_WQXGA2),          MP_ROM_INT(OMV_CSI_FRAMESIZE_WQXGA2) },   /* 2592x1944 */
 
+    // Triggered modes
+    { MP_ROM_QSTR(MP_QSTR_TRIGGER_OFF),     MP_ROM_INT(OMV_CSI_TRIGGER_OFF) },
+    { MP_ROM_QSTR(MP_QSTR_TRIGGER_OUT),     MP_ROM_INT(OMV_CSI_TRIGGER_OUT) },
+    { MP_ROM_QSTR(MP_QSTR_TRIGGER_IN),      MP_ROM_INT(OMV_CSI_TRIGGER_IN) },
+    { MP_ROM_QSTR(MP_QSTR_TRIGGER_SOFT),    MP_ROM_INT(OMV_CSI_TRIGGER_SOFT) },
+
     // OMV_CSI_IOCTLs
     { MP_ROM_QSTR(MP_QSTR_IOCTL_SET_READOUT_WINDOW),    MP_ROM_INT(OMV_CSI_IOCTL_SET_READOUT_WINDOW) },
     { MP_ROM_QSTR(MP_QSTR_IOCTL_GET_READOUT_WINDOW),    MP_ROM_INT(OMV_CSI_IOCTL_GET_READOUT_WINDOW) },
@@ -1564,6 +1698,7 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_IOCTL_LEPTON_GET_MODE),       MP_ROM_INT(OMV_CSI_IOCTL_LEPTON_GET_MODE) },
     { MP_ROM_QSTR(MP_QSTR_IOCTL_LEPTON_SET_RANGE),      MP_ROM_INT(OMV_CSI_IOCTL_LEPTON_SET_RANGE) },
     { MP_ROM_QSTR(MP_QSTR_IOCTL_LEPTON_GET_RANGE),      MP_ROM_INT(OMV_CSI_IOCTL_LEPTON_GET_RANGE) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_LEPTON_READ_TEMPS),     MP_ROM_INT(OMV_CSI_IOCTL_LEPTON_READ_TEMPS) },
     #if (OMV_HM01B0_ENABLE == 1)
     { MP_ROM_QSTR(MP_QSTR_IOCTL_HIMAX_MD_ENABLE),       MP_ROM_INT(OMV_CSI_IOCTL_HIMAX_MD_ENABLE) },
     { MP_ROM_QSTR(MP_QSTR_IOCTL_HIMAX_MD_WINDOW),       MP_ROM_INT(OMV_CSI_IOCTL_HIMAX_MD_WINDOW) },
@@ -1657,6 +1792,30 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_BOSON_SPOT_METER_FAHRENHEIT),           MP_ROM_INT(OMV_CSI_BOSON_SPOT_METER_FAHRENHEIT) },
     { MP_ROM_QSTR(MP_QSTR_BOSON_SPOT_METER_KELVIN),               MP_ROM_INT(OMV_CSI_BOSON_SPOT_METER_KELVIN) },
     #endif
+
+    #if (OMV_CSI_TOF_ENABLE == 1)
+    // Time-of-flight sensors.
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_PLANES),             MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_PLANES) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_SET_PLANES),             MP_ROM_INT(OMV_CSI_IOCTL_TOF_SET_PLANES) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_ENABLED_PLANES),     MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_ENABLED_PLANES) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_READ_PLANES),            MP_ROM_INT(OMV_CSI_IOCTL_TOF_READ_PLANES) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_SET_RANGE),              MP_ROM_INT(OMV_CSI_IOCTL_TOF_SET_RANGE) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_RANGE),              MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_RANGE) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_SET_MODE),               MP_ROM_INT(OMV_CSI_IOCTL_TOF_SET_MODE) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_MODE),               MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_MODE) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_INTRINSICS),         MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_INTRINSICS) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_SET_FILTER),             MP_ROM_INT(OMV_CSI_IOCTL_TOF_SET_FILTER) },
+    { MP_ROM_QSTR(MP_QSTR_IOCTL_TOF_GET_FILTER),             MP_ROM_INT(OMV_CSI_IOCTL_TOF_GET_FILTER) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_DEPTH),                  MP_ROM_INT(OMV_CSI_TOF_PLANE_DEPTH) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_SIGNAL),                 MP_ROM_INT(OMV_CSI_TOF_PLANE_SIGNAL) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_AMBIENT),                MP_ROM_INT(OMV_CSI_TOF_PLANE_AMBIENT) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_SPADS),                  MP_ROM_INT(OMV_CSI_TOF_PLANE_SPADS) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_SNR),                    MP_ROM_INT(OMV_CSI_TOF_PLANE_SNR) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_SIGMA),                  MP_ROM_INT(OMV_CSI_TOF_PLANE_SIGMA) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_PLANE_STATUS),                 MP_ROM_INT(OMV_CSI_TOF_PLANE_STATUS) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_MODE_PRECISION),               MP_ROM_INT(OMV_CSI_TOF_MODE_PRECISION) },
+    { MP_ROM_QSTR(MP_QSTR_TOF_MODE_RANGE),                   MP_ROM_INT(OMV_CSI_TOF_MODE_RANGE) },
+    #endif
 };
 static MP_DEFINE_CONST_DICT(globals_dict, globals_dict_table);
 
@@ -1665,5 +1824,11 @@ const mp_obj_module_t csi_module = {
     .globals = (mp_obj_t) &globals_dict,
 };
 
+void py_csi_init0(void) {
+    // Clear root pointers after a soft-reset, as the objects were freed with the heap.
+    memset(MP_STATE_PORT(py_csi_obj), 0, sizeof(MP_STATE_PORT(py_csi_obj)));
+}
+
+MP_REGISTER_ROOT_POINTER(mp_obj_t py_csi_obj[OMV_CSI_MAX_DEVICES]);
 MP_REGISTER_MODULE(MP_QSTR_csi, csi_module);
-#endif // MICROPY_PY_CSI_NG
+#endif // MICROPY_PY_CSI

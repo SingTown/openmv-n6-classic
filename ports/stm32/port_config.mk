@@ -112,6 +112,7 @@ MPY_CFLAGS += -DMICROPY_STREAMS_POSIX_API=1
 
 MPY_CFLAGS += -I$(MP_BOARD_CONFIG_DIR)
 MPY_CFLAGS += -I$(TOP_DIR)/$(MICROPY_DIR)/ports/stm32
+MPY_CFLAGS += -I$(TOP_DIR)/$(MICROPY_DIR)/ports/stm32/tinyusb_port
 MPY_CFLAGS += -I$(TOP_DIR)/$(MICROPY_DIR)/ports/stm32/usbdev/core/inc
 MPY_CFLAGS += -I$(TOP_DIR)/$(MICROPY_DIR)/ports/stm32/usbdev/class/inc
 
@@ -131,6 +132,7 @@ include protocol/protocol.mk
 include drivers/drivers.mk
 include lib/imlib/imlib.mk
 include lib/apriltag/apriltag.mk
+include lib/fusion.mk
 include lib/tflm/tflm.mk
 include lib/stai/stai.mk
 include ports/ports.mk

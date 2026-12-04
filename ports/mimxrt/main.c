@@ -67,7 +67,9 @@
 
 #include "board_config.h"
 #include "framebuffer.h"
+#include "py_image.h"
 #include "omv_csi.h"
+#include "py_csi.h"
 #include "file_utils.h"
 #include "mp_utils.h"
 #include "mimxrt_hal.h"
@@ -102,6 +104,9 @@ soft_reset:
     #if MICROPY_PY_PROTOCOL
     py_protocol_init0();
     #endif // MICROPY_PY_PROTOCOL
+    #if MICROPY_PY_CSI
+    py_csi_init0();
+    #endif // MICROPY_PY_CSI
     #if MICROPY_PY_FIR
     py_fir_init0();
     #endif // MICROPY_PY_FIR
@@ -109,6 +114,7 @@ soft_reset:
     imlib_init();
     readline_init0();
     framebuffer_init0();
+    py_font_init0();
     omv_csi_init0();
     machine_adc_init();
     #if MICROPY_PY_MACHINE_SDCARD
