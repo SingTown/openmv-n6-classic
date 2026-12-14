@@ -8,8 +8,7 @@
 #       exit status come back as they are
 #   tools/remote.sh bg <name> <command…>
 #       sync, then run the command in the background there (it survives the connection), its output
-#       going to a log; for long builds and training. A name is letters, digits and ._-, starting
-#       with a letter or digit
+#       going to a log; for long builds and training
 #   tools/remote.sh log [<name> [-f]]
 #       without a name, list the background jobs; with one, whether it is still running and the last
 #       50 lines of its log (-f keeps following it)
@@ -17,7 +16,7 @@
 #       only sync
 #   tools/remote.sh pull <path…>
 #       copy files or directories of the build host's copy back to the same place here (build
-#       outputs, data recorded on a board, …); never .git
+#       outputs, data recorded on a board, …)
 #   tools/remote.sh shell
 #       log in to this checkout's directory on the build host
 #   tools/remote.sh dir
@@ -25,24 +24,22 @@
 #   tools/remote.sh rm
 #       delete this checkout's directory on the build host (when the checkout is done with)
 #
-# A command is handled as ssh handles it: the arguments are joined with spaces into one line for
-# bash -l on the build host (which finds uv and node in ~/.local/bin), so quote a command with &&,
-# pipes or $VARIABLES as a whole: tools/remote.sh run 'make -C a && make b'
+# A command is handled as ssh handles it: the arguments are joined with spaces into one line for the
+# build host's login shell (bash -l, which finds uv and node in ~/.local/bin), so quote a command with
+# &&, pipes or $VARIABLES as a whole: tools/remote.sh run 'make -C a && make b'
 #
 # Build host: $REMOTE_BUILD_HOST, else `git config remote-build.host` (an ssh destination such as
 #   developer@192.168.2.4; set it once with --global for every repository). It must take the ssh key
-#   without a password and have rsync and bash.
-# Directory there: <root>/<repository>/main for the main checkout and <root>/<repository>/worktrees/<id>
-#   for a git worktree, <id> being its name under .git/worktrees, so every checkout has a directory of
-#   its own. The root is mac-sync in the ssh user's home ($REMOTE_BUILD_ROOT or
-#   `git config remote-build.root` to change it), the repository the name of the main checkout's
-#   directory. A directory remembers which checkout it belongs to and refuses any other.
+#   without a password and have rsync.
+# Directory there: <root>/<repository>/<checkout>. The root is mac-sync in the ssh user's home
+#   ($REMOTE_BUILD_ROOT or `git config remote-build.root` to change it), the repository is the name of
+#   the main checkout's directory, and the checkout is "main" for the main checkout and the
+#   directory name of a git worktree otherwise: every checkout of a repository has its own directory.
 # The directory is a mirror of the checkout: after a sync it is the same as here, and what is not here
 #   is deleted. Only EXCLUDES below, .git, .claude and .remote are each side's own (neither copied nor
 #   deleted); build outputs live there. Never edit code in that directory.
 #   No sync happens while a background job of that directory is running (it would change files the job
-#   is using): wait for it, or use another checkout. Commands of one checkout that sync wait for each
-#   other here, until the command they run there has finished.
+#   is using): wait for it, or use another checkout.
 #   A new directory starts as a copy of another directory of the repository on the build host, so the
 #   first sync only sends the differences.
 # Submodules: a sync first initializes the ones that are not. In a git worktree they are cloned from
@@ -55,17 +52,15 @@ set -euo pipefail
 # Each side's own (neither copied nor deleted): the build outputs in build/ and mpy-cross's build/.
 # Some submodules commit directories named build, so the name is not excluded everywhere.
 EXCLUDES=(/build /lib/micropython/mpy-cross/build __pycache__)
-# Run in the build host's directory after every sync, $REMOTE_REPO being the directory of every copy
-# of this repository there (empty: nothing)
+# Run in the build host's directory after every sync (empty: nothing)
 AFTER_SYNC=''
 # ---- The same in every repository ----
 
 SELF=$0
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-GITDIR=$(git -C "$REPO" rev-parse --absolute-git-dir)
 MAIN=$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")
 NAME=$(basename "$MAIN")
-if [ "$REPO" = "$MAIN" ]; then CHECKOUT=main; else CHECKOUT=worktrees/$(basename "$GITDIR"); fi
+if [ "$REPO" = "$MAIN" ]; then CHECKOUT=main; else CHECKOUT=$(basename "$REPO"); fi
 
 usage() {
 	sed -n '2,/^set -euo pipefail/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -93,15 +88,6 @@ fi
 
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10"
 
-# Quote a string for any POSIX shell: the ssh account's shell reads the command line first
-shq() {
-	local s=${1//\'/\'\\\'\'}
-	printf "'%s'" "$s"
-}
-
-# Which checkout a directory belongs to, kept in its .remote/owner
-OWNER=$(shq "$REPO")
-
 # Run a command line on the build host
 remote() {
 	# shellcheck disable=SC2086
@@ -114,51 +100,17 @@ ssh_failed() {
 	exit 1
 }
 
-# Run one command line in this checkout's directory on the build host, in bash -l, with $REMOTE_REPO
-# the directory that holds every copy of this repository there
+# Run one command line in this checkout's directory on the build host, in a login shell
 in_dir() {
-	remote "cd $ROOT/$NAME && REMOTE_REPO=\$PWD && export REMOTE_REPO && cd $CHECKOUT && exec bash -lc $(shq "$1")"
+	remote "cd $DIR && exec bash -lc $(printf %q "$1")"
 }
 
 check_name() {
-	if ! [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-		echo "A background job's name is letters, digits and ._-, starting with a letter or digit: $1" >&2
+	if ! [[ $1 =~ ^[A-Za-z0-9._-]+$ ]]; then
+		echo "A background job's name may only have letters, digits and ._-: $1" >&2
 		exit 2
 	fi
 }
-
-# One command of this checkout at a time from here to the end of what it runs on the build host, so
-# that no sync changes files under another one's command or between its check and its background job
-LOCK=$GITDIR/remote-sh.lock
-take_lock() {
-	local pid said=""
-	until mkdir "$LOCK" 2> /dev/null; do
-		pid=$(cat "$LOCK/pid" 2> /dev/null || true)
-		if [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null; then
-			rm -rf "$LOCK"
-			continue
-		fi
-		if [ -z "$said" ]; then
-			echo "Waiting for another $SELF command of this checkout to finish…" >&2
-			said=1
-		fi
-		sleep 1
-	done
-	echo $$ > "$LOCK/pid"
-	trap 'rm -rf "$LOCK"' EXIT
-}
-
-# Remote shell code: fail when this directory belongs to another checkout, or a background job runs in it
-GUARD="if [ -f .remote/owner ] && [ \"\$(cat .remote/owner)\" != $OWNER ]; then
-		echo \"~/$DIR belongs to the checkout \$(cat .remote/owner), not to $OWNER: give this one another remote-build.root\" >&2
-		exit 5
-	fi
-	for p in .remote/*.pid; do
-		[ -f \"\$p\" ] && kill -0 \"\$(cat \"\$p\")\" 2>/dev/null || continue
-		n=\${p#.remote/}
-		echo \"The background job \${n%.pid} is running on the build host, and this would change files it uses: wait for it ($SELF log \${n%.pid}) or use another checkout\" >&2
-		exit 4
-	done"
 
 # The name in .gitmodules of the submodule at path $2 of the repository in $1
 sm_name() {
@@ -209,17 +161,21 @@ sync_repo() {
 	local -a ex=(--exclude=.git --exclude=.DS_Store --exclude=/.claude --exclude=/.remote)
 	local e q="" rc=0
 	for e in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do ex+=("--exclude=$e"); done
-	for e in "${ex[@]}"; do q+=" $(shq "$e")"; done
+	for e in "${ex[@]}"; do q+=" $(printf %q "$e")"; done
 	remote "command -v rsync >/dev/null || { echo 'The build host has no rsync: sudo apt install rsync there' >&2; exit 3; }
 		if [ ! -d $DIR ]; then
-			for s in $ROOT/$NAME/main/ $ROOT/$NAME/worktrees/*/; do
+			for s in $ROOT/$NAME/*/; do
 				[ -d \"\$s\" ] || continue
 				mkdir -p $DIR && rsync -a$q \"\$s\" $DIR/ && echo \"New directory: started it as a copy of \$s on the build host\" >&2
 				break
 			done
 		fi
-		mkdir -p $DIR/.remote && cd $DIR && $GUARD
-		printf '%s\n' $OWNER > .remote/owner" || rc=$?
+		mkdir -p $DIR/.remote && cd $DIR/.remote
+		for p in *.pid; do
+			[ -f \"\$p\" ] && kill -0 \"\$(cat \"\$p\")\" 2>/dev/null || continue
+			echo \"The background job \${p%.pid} is running on the build host and a sync would change files it uses: wait for it ($SELF log \${p%.pid}) or use another checkout\" >&2
+			exit 4
+		done" || rc=$?
 	[ $rc -eq 255 ] && ssh_failed
 	[ $rc -eq 0 ] || exit $rc
 	# The build host may be on Wi-Fi: try once more when the connection drops
@@ -233,7 +189,6 @@ sync_repo() {
 case "$CMD" in
 	run)
 		[ $# -gt 0 ] || usage
-		take_lock
 		sync_repo
 		rc=0
 		in_dir "$*" || rc=$?
@@ -245,12 +200,11 @@ case "$CMD" in
 		name=$1
 		shift
 		check_name "$name"
-		take_lock
 		sync_repo
 		job="$*"
 		wrapped="$job"$'\n''echo "== exit status $? ($(date "+%F %T %Z"))"'
-		remote "cd $DIR && echo \"== \$(date '+%F %T %Z') started: \"$(shq "$job") > .remote/$name.log &&
-			{ nohup setsid bash -lc $(shq "$wrapped") >> .remote/$name.log 2>&1 < /dev/null & echo \$! > .remote/$name.pid; }"
+		remote "cd $DIR && echo \"== \$(date '+%F %T %Z') started: \"$(printf %q "$job") > .remote/$name.log &&
+			{ nohup setsid bash -lc $(printf %q "$wrapped") >> .remote/$name.log 2>&1 < /dev/null & echo \$! > .remote/$name.pid; }"
 		echo "Started $name in the background on the build host; its log: $SELF log $name"
 		;;
 	log)
@@ -259,8 +213,8 @@ case "$CMD" in
 				for l in *.log; do
 					[ -f \"\$l\" ] || continue
 					n=\${l%.log}
-					if kill -0 \"\$(cat ./\$n.pid 2>/dev/null)\" 2>/dev/null; then s=running; else s=finished; fi
-					echo \"\$n  \$s  \$(tail -n 1 ./\$l)\"
+					if kill -0 \"\$(cat \$n.pid 2>/dev/null)\" 2>/dev/null; then s=running; else s=finished; fi
+					echo \"\$n  \$s  \$(tail -n 1 \$l)\"
 				done"
 			exit 0
 		fi
@@ -273,30 +227,28 @@ case "$CMD" in
 		fi
 		remote "$status; tail -n 50 $name.log"
 		;;
-	sync)
-		take_lock
-		sync_repo
-		;;
+	sync) sync_repo ;;
 	pull)
 		[ $# -gt 0 ] || usage
-		take_lock
 		for p in "$@"; do
 			p=${p%/}
-			if ! [[ $p =~ ^[A-Za-z0-9._/@+-]+$ ]] || [[ /$p/ == */../* ]] || [[ /$p/ == */.git/* ]] || [[ $p == /* ]]; then
-				echo "Give a path inside the repository, of letters, digits and ._/@+-, not in .git: $p" >&2
+			if ! [[ $p =~ ^[A-Za-z0-9._/@+-]+$ ]] || [[ /$p/ == */../* ]] || [[ $p == /* ]]; then
+				echo "Give a path inside the repository, of letters, digits and ._/@+-: $p" >&2
 				exit 2
 			fi
 			mkdir -p "$REPO/$(dirname "$p")"
-			rsync -a -e "ssh $SSH_OPTS" --exclude=.git --exclude=/.remote "$HOST:$DIR/$p" "$REPO/$(dirname "$p")/"
+			rsync -a -e "ssh $SSH_OPTS" "$HOST:$DIR/$p" "$REPO/$(dirname "$p")/"
 			echo "Copied back $p"
 		done
 		;;
 	shell) exec ssh $SSH_OPTS -t "$HOST" "cd $DIR && exec bash -l" ;;
 	dir) echo "$HOST:~/$DIR" ;;
 	rm)
-		take_lock
 		remote "test -d $DIR || exit 0
-			cd $DIR && $GUARD
-			cd && rm -rf $DIR && echo 'Deleted ~/$DIR on the build host'"
+			for p in $DIR/.remote/*.pid; do
+				[ -f \"\$p\" ] && kill -0 \"\$(cat \"\$p\")\" 2>/dev/null || continue
+				echo 'A background job is still running there: wait for it first' >&2; exit 4
+			done
+			rm -rf $DIR && echo 'Deleted ~/$DIR on the build host'"
 		;;
 esac
